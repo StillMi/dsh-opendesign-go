@@ -43,11 +43,13 @@ const WAIT_ATTEMPTS = 12
  * How many times one value may actually be written.
  *
  * Every `settings.update` makes the host lock the profile directory and rewrite
- * the whole composition document, which recomposes the plugin tree. A retry is
- * therefore far more expensive than a missed cache write: give up after two
- * attempts and leave the page showing the previous value.
+ * the whole composition document, which recomposes the plugin tree. A conflict
+ * means the value never reached the document and no rewrite happened, so only
+ * those attempts are retried — with a short pause for the other writer to
+ * settle and a fresh revision. Four attempts ride out a burst of concurrent
+ * cached-field writes without looping.
  */
-const WRITE_ATTEMPTS = 2
+const WRITE_ATTEMPTS = 4
 
 /** Backoff before the next pass; linear and capped so a late mount costs seconds. */
 const backoff = (attempt: number): Promise<void> =>
@@ -61,6 +63,33 @@ function errorCodeOf(error: unknown): string | undefined {
 }
 
 /**
+ * HMR's transaction marker, as the Host exposes it on the `hmr` service.
+ *
+ * `dsh-hmr` rejects `settings.update` calls made from async work created inside
+ * an HMR transaction (plugin reload / profile recomposition) with
+ * "HMR transactions cannot be nested". Timers created while a plugin was being
+ * reloaded inherit that async-local marker forever, so every later write from
+ * them would be refused. Running the write outside the marker is what makes the
+ * reloaded instance behave like one started with the app.
+ */
+interface HmrTransactionScope {
+  readonly executing?: { exit?<T>(operation: () => T): T }
+}
+
+/** Run one operation with no inherited HMR transaction marker. */
+function outsideHmrTransaction<T>(ctx: Context, operation: () => T): T {
+  try {
+    const hmr = ctx.get('hmr' as never) as HmrTransactionScope | undefined
+    const executing = hmr?.executing
+    return executing !== undefined && typeof executing.exit === 'function'
+      ? executing.exit(operation)
+      : operation()
+  } catch {
+    return operation()
+  }
+}
+
+/**
  * The last value this process wrote for each field, per host context.
  *
  * `describe()` reflects the live fiber config, which the host only republishes
@@ -71,6 +100,25 @@ function errorCodeOf(error: unknown): string | undefined {
  * the user made.
  */
 const lastWritten = new WeakMap<object, Map<string, string>>()
+
+/**
+ * Per-context write chains.
+ *
+ * Several cached fields are published by independent timers and startup reads.
+ * Each write fences on the revision it just read, so concurrent writes from
+ * this plugin would conflict with each other and most of them would give up.
+ * Chaining them serializes our own writers; foreign edits still surface as a
+ * conflict and are retried with a fresh revision.
+ */
+const writeQueues = new WeakMap<object, Promise<unknown>>()
+
+/** Run one write after every earlier write from this context has settled. */
+function enqueueWrite<T>(ctx: object, task: () => Promise<T>): Promise<T> {
+  const previous = writeQueues.get(ctx) ?? Promise.resolve()
+  const run = previous.then(task, task)
+  writeQueues.set(ctx, run.then(() => undefined, () => undefined))
+  return run
+}
 
 /** The per-context record of what was written, created on first use. */
 function writtenFor(ctx: object): Map<string, string> {
@@ -154,7 +202,7 @@ export function fieldWriterOf(ctx: Context): ((field: string, json: string) => P
   if (ctx.get('settings') === undefined) {
     ctx.logger.info('llm-opendesign-go: settings service not mounted at activation; each write will report its own outcome')
   }
-  return async (field: string, json: string) => {
+  const write = async (field: string, json: string): Promise<boolean> => {
     const written = writtenFor(ctx)
     // Published cache fields are polls of the outside world, and most polls
     // answer with the value already stored. Every write makes the host lock the
@@ -162,7 +210,9 @@ export function fieldWriterOf(ctx: Context): ((field: string, json: string) => P
     // recomposes this very plugin tree — so an unchanged value must never reach
     // `update`. The last write is checked first because `describe()` lags the
     // document by one recomposition.
-    if (written.get(field) === json) return true
+    if (written.get(field) === json) {
+      return true
+    }
 
     // The entry reaches the projection on the settings service's own schedule,
     // not at `apply` time, so an early write finds no service or no row yet.
@@ -203,18 +253,22 @@ export function fieldWriterOf(ctx: Context): ((field: string, json: string) => P
         ctx.logger.warn(`llm-opendesign-go: settings row for "${PROFILE_ENTRY_ID}" vanished; ${field} was not cached`)
         return false
       }
-      if (current.value?.[field] === json || written.get(field) === json) return true
+      if (current.value?.[field] === json || written.get(field) === json) {
+        return true
+      }
       try {
         // Fence on the revision just read: a concurrent edit from the page must
         // win rather than be silently overwritten by a background refresh.
-        await settings.update!(PROFILE_ENTRY_ID, { [field]: json }, current.revision)
+        await outsideHmrTransaction(ctx, () => settings.update!(PROFILE_ENTRY_ID, { [field]: json }, current.revision))
         written.set(field, json)
         return true
       } catch (error) {
         const code = errorCodeOf(error)
         if (code === 'SETTINGS_CONFLICT') {
           // The page edited this entry after the value was read. Retrying once
-          // picks up the new revision; retrying harder would fight the user.
+          // picks up the new revision. A short pause lets a concurrent writer
+          // (the page, or another cached field) settle before we re-read.
+          await backoff(attempt)
           continue
         }
         ctx.logger.warn(`llm-opendesign-go: could not cache ${field} (${String(error)})`)
@@ -224,6 +278,7 @@ export function fieldWriterOf(ctx: Context): ((field: string, json: string) => P
     ctx.logger.warn(`llm-opendesign-go: gave up caching ${field} after a revision conflict`)
     return false
   }
+  return (field: string, json: string) => enqueueWrite(ctx, () => write(field, json))
 }
 
 /**

@@ -2,6 +2,33 @@
 
 版本号与 GitHub 的 `vX.Y.Z` 标签一一对应。安装方式见 [README](README.md)。
 
+## 0.1.27
+
+修「读取额度卡死、一直获取不到」：DSH 0.3 的 HMR 重载之后，插件在定时器里的所有配置写回都被宿主拒绝。
+
+### 现象
+
+点「刷新」一直停在「读取中…」，额度数字永远停在旧读数；`usageJson` 的 `attemptedAt` 不再前进，模型目录的写回也不再落地。重启宿主后立即恢复正常，等插件文件动过一次（HMR 自动重载）之后又复发。
+
+### 原因
+
+两个缺陷叠在一起：
+
+1. **HMR 事务上下文残留。** `dsh-hmr` 用 `AsyncLocalStorage` 标记重载/重排事务，事务内再调用 `settings.update` 会抛 `Error: HMR transactions cannot be nested`。被 HMR 重载的插件实例在事务上下文里执行 `apply()`，它创建的 60 秒轮询与 1 秒监听定时器继承了这个标记；之后每次在定时器回调里写配置都被拒绝。写回失败只记日志不改状态，`usageJson` 就永远冻结在旧值，刷新按钮也因为收不到新的 `attemptedAt` 而一直等。
+2. **缓存字段并发写入互相冲突。** 启动/重载时 `reportJson`、`diagnosticsJson`、`catalogJson`、`updateJson`、`usageJson` 同时写回，各自带着刚读到的 revision 提交；后写者撞上 `SETTINGS_CONFLICT`，原实现最多试两次就放弃，所以刚重载后的第一次写回几乎必失败。
+
+### 改法
+
+1. `src/host-settings.ts` 的写入经过 `outsideHmrTransaction`：宿主提供 `hmr.executing.exit` 时，先退出继承的 AsyncLocalStorage 上下文再调用 `settings.update`；重载实例的定时写回与正常启动的实例等价。
+2. 每个上下文的写入用 `enqueueWrite` 串行化，同一插件的多个字段不再互相撞 revision；`settings.update` 的 `SETTINGS_CONFLICT` 重试从 2 次提到 4 次，每次冲突后短暂退避并重读 revision。
+3. 额度读取加固：整次读取加 20 秒硬截止（凭据解析或传输挂住也会返回错误快照并推进 `attemptedAt`）；同一时刻只保留一个 in-flight 读取；`enabled` 纳入 `quotaKey`；`loader/volatile-update` 收到 `refreshNonce`、额度来源、账号等字段变化时直接触发一次 tick，不再只依赖 1 秒轮询；定时器回调加 try/catch，单次 tick 抛错不会中断下一次调度。
+
+### 验证
+
+- 新增测试：`host-settings.spec.ts` 覆盖「继承 HMR 事务时先退出再写」与「并发写入由本插件串行化」，冲突重试上限断言更新为 4 次；全部 51 个文件、546 项通过。
+- 宿主实测：触发 HMR 重载后（重载发生在 HMR 事务内）写入全部成功，`usageJson` 的 `attemptedAt` 恢复前进、`diagnosticsJson` 的 `asOf` 更新、`registered=true`；重载过程中先前的 `HMR transactions cannot be nested` 不再出现。
+- `tsc` 主机端/客户端、`check:dist`、`plugin-smoke` 全绿。
+
 ## 0.1.26
 
 StillMi 维护分支的第一个版本，修两处在 DSH 0.3.0-rc.2 上实际撞到的问题。

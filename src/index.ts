@@ -33,7 +33,7 @@ import { priceOf } from './pricing.ts'
 import { locateVela } from './vela-locate.ts'
 import { readVelaUsage } from './vela-billing.ts'
 import { CONTROL_KEY_REF, readControlKeyUsage } from './control-key-usage.ts'
-import { effectsOfVolatileUpdate } from './config-reactivity.ts'
+import { effectsOfVolatileUpdate, volatileFields } from './config-reactivity.ts'
 import type { RouteDiagnostics } from './diagnostics.ts'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { join } from 'node:path'
@@ -295,10 +295,14 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
       if (snapshot === undefined) return
       pendingUsage = undefined
       const write = fieldWriterOf(ctx)
-      if (write === undefined) return
+      if (write === undefined) {
+        return
+      }
       // Refusals are left to the next poll: this field is republished by the
       // quota timer, so a missed write costs one interval rather than sticking.
-      void write('usageJson', JSON.stringify(snapshot))
+      void write('usageJson', JSON.stringify(snapshot)).then((stored) => {
+      }, (error: unknown) => {
+      })
     },
   })
   ctx.effect(() => () => { usageThrottle.dispose() })
@@ -370,9 +374,57 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     }
   }
 
+  /**
+   * Hard ceiling for one quota read.
+   *
+   * Every source already bounds itself (fetch 15 s, vela 15 s per call), but a
+   * read must also survive a credential lookup or a transport path that never
+   * settles: the refresh button and the scheduler wait on the whole promise, so
+   * an unbounded read is the "读取中… forever" failure.
+   */
+  const QUOTA_READ_DEADLINE_MS = 20_000
+
+  /** One shared read, so a hung source cannot pile up one promise per tick. */
+  let quotaReadInflight: Promise<UsageSnapshot> | undefined
+
+  /** Read quota, sharing an in-flight attempt and resolving by the deadline. */
+  const readQuota = (config: OpenDesignConfig): Promise<UsageSnapshot> => {
+    if (quotaReadInflight === undefined) {
+      quotaReadInflight = readQuotaSnapshot(config).finally(() => { quotaReadInflight = undefined })
+    }
+    const pending = quotaReadInflight
+    return new Promise<UsageSnapshot>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (snapshot: UsageSnapshot): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        resolve(snapshot)
+      }
+      timer = setTimeout(() => {
+        finish({
+          asOf: new Date().toISOString(),
+          tier: '',
+          eligible: false,
+          windows: [],
+          error: `额度读取超时（${QUOTA_READ_DEADLINE_MS / 1000} 秒），请检查网络后重试`,
+        })
+      }, QUOTA_READ_DEADLINE_MS)
+      pending.then(finish, (error: unknown) => finish({
+        asOf: new Date().toISOString(),
+        tier: '',
+        eligible: false,
+        windows: [],
+        error: `额度读取失败：${error instanceof Error ? error.message : String(error)}`,
+      }))
+    })
+  }
+
   const refreshUsage = async (options: { force?: boolean } = {}): Promise<UsageSnapshot | undefined> => {
     const config = current()
-    let snapshot = await readQuotaSnapshot(config)
+    const startedAt = Date.now()
+    let snapshot = await readQuota(config)
     if (usable(snapshot)) {
       lastGoodUsage = { source: usageSource(config), snapshot }
     } else if (lastGoodUsage !== undefined && lastGoodUsage.source === usageSource(config)) {
@@ -586,9 +638,15 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     config.workspaceId,
     config.refreshNonce,
     config.apiKeyEnv,
+    String(config.enabled),
     String(credentialEpoch),
     ...(config.accounts ?? []).map((account) => `${account.apiKeyEnv}:${account.workspaceId ?? ''}`),
   ].join('|')
+  /** Config fields that change which quota source is read or force a re-read. */
+  const QUOTA_FIELDS = new Set([
+    'refreshNonce', 'useVelaCredential', 'sessionRef', 'workspaceId',
+    'apiKeyEnv', 'accounts', 'autoSwitch', 'enabled',
+  ])
   let lastUsageKey = quotaKey(current())
   let retries = 0
   // Timestamp of the previous attempt, which the backoff measures against.
@@ -629,22 +687,34 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     const step = (): void => {
       // `tick` queues the read and returns; overlapping reads are already
       // collapsed inside refreshIfConfigured by the usage cache key.
-      tick(false)
-      // Model catalogs drift (new models appear, retired ones leave), so the
-      // same minute timer refreshes them on a much slower cadence.
-      maybeRefreshCatalog()
+      try {
+        tick(false)
+      } catch (error) {
+        ctx.logger.warn(`llm-opendesign-go: quota tick failed (${String(error)})`)
+      }
+      try {
+        // Model catalogs drift (new models appear, retired ones leave), so the
+        // same minute timer refreshes them on a much slower cadence.
+        maybeRefreshCatalog()
+      } catch (error) {
+        ctx.logger.warn(`llm-opendesign-go: catalog tick failed (${String(error)})`)
+      }
       timer = setTimeout(step, SLOW_POLL_MS)
     }
     const watch = setInterval(() => {
-      const config = current()
-      if (quotaKey(config) === lastUsageKey) return
-      // A change is the user waiting on a result: read now rather than at the
-      // next scheduled tick.
-      if (timer !== undefined) {
-        clearTimeout(timer)
-        timer = undefined
+      try {
+        const config = current()
+        if (quotaKey(config) === lastUsageKey) return
+        // A change is the user waiting on a result: read now rather than at the
+        // next scheduled tick.
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        step()
+      } catch (error) {
+        ctx.logger.warn(`llm-opendesign-go: quota watch failed (${String(error)})`)
       }
-      step()
     }, FAST_WATCH_MS)
     timer = setTimeout(step, SLOW_POLL_MS)
     return () => {
@@ -963,6 +1033,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    */
   const onVolatileUpdate = (paths: unknown): void => {
     const effects = effectsOfVolatileUpdate(paths)
+    const fields = volatileFields(paths)
     if (effects.resyncRoute) {
       syncRoute()
       // Account/reference switches change which catalog the gateway answers
@@ -973,6 +1044,16 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
       void refreshCatalog()
     }
     if (effects.notifyModels) emitModelsUpdated()
+    // React to quota-related switches directly instead of waiting for the
+    // one-second config watch. The refresh button (refreshNonce) must read
+    // immediately even if the watch timer was somehow lost.
+    if (fields.some((field) => QUOTA_FIELDS.has(field))) {
+      try {
+        tick(false)
+      } catch (error) {
+        ctx.logger.warn(`llm-opendesign-go: quota tick after config change failed (${String(error)})`)
+      }
+    }
   }
   try {
     const events = ctx as unknown as { on(event: string, listener: (paths: unknown) => void): unknown }

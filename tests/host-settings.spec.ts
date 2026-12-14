@@ -30,6 +30,8 @@ interface FakeOptions {
   present?: boolean
   /** Number of leading `describe` calls that report no row yet. */
   absentFirst?: number
+  /** HMR transaction marker, to reproduce the nested-transaction refusal. */
+  hmr?: { executing: { active: boolean, exit<T>(fn: () => T): T } }
 }
 
 /** Build a context whose settings service behaves like the host's. */
@@ -56,6 +58,7 @@ function fakeHost(options: FakeOptions = {}): FakeHost {
     },
     update: async (ns: string, patch: Record<string, unknown>, expected?: number): Promise<void> => {
       updates.push({ ns, patch, ...(expected === undefined ? {} : { revision: expected }) })
+      if (options.hmr?.executing.active === true) throw new Error('HMR transactions cannot be nested')
       const failure = failures.shift()
       if (failure !== undefined) throw failure
       for (const [key, value] of Object.entries(patch)) {
@@ -66,7 +69,11 @@ function fakeHost(options: FakeOptions = {}): FakeHost {
   }
 
   const ctx = {
-    get: (name: string) => (name === 'settings' ? settings : undefined),
+    get: (name: string) => {
+      if (name === 'settings') return settings
+      if (name === 'hmr') return options.hmr
+      return undefined
+    },
     logger: {
       info: () => undefined,
       warn: (message: string) => { warnings.push(message) },
@@ -124,12 +131,45 @@ describe('fieldWriterOf', () => {
     expect(host.describes).toBeGreaterThanOrEqual(2)
   })
 
-  it('gives up after one conflict retry instead of looping', async () => {
-    const host = fakeHost({ values: { usageJson: '{"a":1}' }, failures: [conflict(), conflict(), conflict()] })
+  it('gives up after a bounded number of conflict retries instead of looping', async () => {
+    const host = fakeHost({ values: { usageJson: '{"a":1}' }, failures: [conflict(), conflict(), conflict(), conflict()] })
     const write = fieldWriterOf(host.ctx)!
     await write('usageJson', '{"a":2}')
-    expect(host.updates).toHaveLength(2)
+    expect(host.updates).toHaveLength(4)
     expect(host.warnings).toHaveLength(1)
+  })
+
+  it('escapes an inherited HMR transaction before writing', async () => {
+    // A plugin instance reloaded by dsh-hmr runs inside its transaction marker;
+    // timers created there inherit it forever. The settings service refuses
+    // nested transactions, so the writer must leave the marker first.
+    const hmr = {
+      executing: {
+        active: true,
+        exit<T>(fn: () => T): T {
+          const previous = this.active
+          this.active = false
+          try { return fn() } finally { this.active = previous }
+        },
+      },
+    }
+    const host = fakeHost({ values: { usageJson: '{"a":1}' }, hmr })
+    const write = fieldWriterOf(host.ctx)!
+    const ok = await write('usageJson', '{"a":2}')
+    expect(ok).toBe(true)
+    expect(host.updates).toHaveLength(1)
+  })
+
+  it('serializes concurrent writes so this plugin does not conflict with itself', async () => {
+    const host = fakeHost({ values: {} })
+    const write = fieldWriterOf(host.ctx)!
+    const [a, b] = await Promise.all([
+      write('usageJson', '{"a":1}'),
+      write('diagnosticsJson', '{"b":2}'),
+    ])
+    expect(a).toBe(true)
+    expect(b).toBe(true)
+    expect(host.updates.map((update) => Object.keys(update.patch)[0]).sort()).toEqual(['diagnosticsJson', 'usageJson'])
   })
 
   it('does not retry a write that failed for a reason of its own', async () => {
