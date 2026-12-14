@@ -16,7 +16,7 @@
 import { useMemo, useState, useEffect, useSyncExternalStore } from 'react'
 import type { ReactElement } from 'react'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
-import { PROFILE_ENTRY_ID, PROTOCOL_IDS, PROTOCOL_LABELS } from '../config-contract.ts'
+import { PROFILE_ENTRY_ID, PROTOCOL_IDS, PROTOCOL_LABELS, REPO_SLUG } from '../config-contract.ts'
 import type { OpenDesignConfig, ProtocolId } from '../config-contract.ts'
 import type { UsageSnapshot } from '../usage-contract.ts'
 import { parseReport, parseUsage } from '../usage-contract.ts'
@@ -459,15 +459,15 @@ export function OpenDesignSection({
       </Card>
 
       <div className={styles.footer}>
-        <a className={styles.link} href="https://github.com/EliteOtaku/dsh-opendesign-go" target="_blank" rel="noreferrer noopener">
+        <a className={styles.link} href={`https://github.com/${REPO_SLUG}`} target="_blank" rel="noreferrer noopener">
           GitHub 仓库 · 欢迎 Star ★
         </a>
         <span className={styles.footerSep}>|</span>
-        <a className={styles.link} href="https://github.com/EliteOtaku/dsh-opendesign-go#readme" target="_blank" rel="noreferrer noopener">
+        <a className={styles.link} href={`https://github.com/${REPO_SLUG}#readme`} target="_blank" rel="noreferrer noopener">
           文档
         </a>
         <span className={styles.footerSep}>|</span>
-        <a className={styles.link} href="https://github.com/EliteOtaku/dsh-opendesign-go/issues" target="_blank" rel="noreferrer noopener">
+        <a className={styles.link} href={`https://github.com/${REPO_SLUG}/issues`} target="_blank" rel="noreferrer noopener">
           反馈问题
         </a>
       </div>

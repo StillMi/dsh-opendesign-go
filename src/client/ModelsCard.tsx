@@ -73,6 +73,29 @@ export function ModelsCard({ form, config, editable }: {
   const [draftMax, setDraftMax] = useState('')
   const [error, setError] = useState<string | undefined>(undefined)
   const [notice, setNotice] = useState<string | undefined>(undefined)
+  const [refreshing, setRefreshing] = useState(false)
+
+  /**
+   * Ask the host for a fresh catalog from the gateway.
+   *
+   * The host watches `refreshNonce` and re-reads `GET /models` on every
+   * change; the same write also wakes the quota refresh, which is harmless.
+   */
+  const refreshCatalog = (): void => {
+    setError(undefined)
+    setNotice(undefined)
+    setRefreshing(true)
+    void form.mutate([{ op: 'set', path: ['refreshNonce'], value: String(Date.now()) }])
+      .then((accepted) => {
+        if (accepted === false) {
+          setError('宿主拒绝了这次刷新')
+          return
+        }
+        setNotice('已请求刷新模型目录')
+      })
+      .catch((reason: unknown) => { setError(String(reason)) })
+      .finally(() => { setRefreshing(false) })
+  }
 
   /**
    * Turn one model on or off in the picker.
@@ -157,7 +180,14 @@ export function ModelsCard({ form, config, editable }: {
   return (
     <Card
       title="可用模型"
-      actions={<span className={styles.cap}>{rows.length} 个</span>}
+      actions={(
+        <span className={styles.actions}>
+          <Button disabled={!editable || refreshing} onClick={refreshCatalog}>
+            {refreshing ? '刷新中…' : '刷新目录'}
+          </Button>
+          <span className={styles.cap}>{rows.length} 个</span>
+        </span>
+      )}
       description={(
         <>
           <span>

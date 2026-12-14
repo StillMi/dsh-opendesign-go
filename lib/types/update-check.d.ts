@@ -24,7 +24,7 @@ export declare const REGISTRY_LATEST_URL = "https://registry.npmjs.org/dsh-opend
  * release and no GitHub Release, so the releases endpoint answers 404 while the
  * tags endpoint carries the whole history.
  */
-export declare const GITHUB_TAGS_URL = "https://api.github.com/repos/EliteOtaku/dsh-opendesign-go/tags?per_page=30";
+export declare const GITHUB_TAGS_URL = "https://api.github.com/repos/StillMi/dsh-opendesign-go/tags?per_page=30";
 /** One release found on the registry. */
 export interface LatestRelease {
     /** Version string as published. */

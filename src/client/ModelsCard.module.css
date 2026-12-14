@@ -94,6 +94,12 @@
   color: var(--ods-text-3);
 }
 
+.actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .error {
   margin: 0;
   font-size: 12px;

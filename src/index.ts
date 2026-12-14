@@ -32,6 +32,8 @@ import { costOf, summarize } from './usage-ledger.ts'
 import { priceOf } from './pricing.ts'
 import { locateVela } from './vela-locate.ts'
 import { readVelaUsage } from './vela-billing.ts'
+import { CONTROL_KEY_REF, readControlKeyUsage } from './control-key-usage.ts'
+import { effectsOfVolatileUpdate } from './config-reactivity.ts'
 import type { RouteDiagnostics } from './diagnostics.ts'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { join } from 'node:path'
@@ -40,7 +42,6 @@ import { nextRetries, readDue } from './quota-cadence.ts'
 import { fetchLatestRelease, fetchLatestTag, snapshotOf } from './update-check.ts'
 import { imageResolverOf } from './image-bytes.ts'
 import type { AttachmentsSeam } from './image-bytes.ts'
-import { homedir } from 'node:os'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import { retainedReading } from './usage-contract.ts'
 import type { UsageSnapshot } from './usage-contract.ts'
@@ -114,7 +115,7 @@ import { fieldWriterOf, installHostSettings } from './host-settings.ts'
 import { createCacheRetry } from './cache-retry.ts'
 import type { CacheSnapshot } from './cache-retry.ts'
 import { createThrottle, systemClock } from './throttle.ts'
-import { OpenDesignUsageService, sessionResolverOf } from './usage.ts'
+import { OpenDesignUsageService } from './usage.ts'
 import { DEFAULT_SESSION_REF } from './config-contract.ts'
 import { IMAGE_TOOL_NAME } from './image-tool.ts'
 import { registerImageTool } from './image-tool-register.ts'
@@ -147,6 +148,41 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     ? (raw as LiveConfig)
     : Config(raw as Partial<OpenDesignConfig> | undefined)
   const current = (): OpenDesignConfig => readConfig(config as LiveConfig)
+
+  /**
+   * Resolve one credential reference through the mounted credentials service.
+   *
+   * Captured from the `ctx.inject(['credentials'])` scope once it exists: a
+   * service is only readable on a context that declared it, and `ctx.get` on
+   * the outer context answers undefined even while a credential is stored.
+   * Falls back to the launch environment for hosts without that service.
+   */
+  let connectedCredentialResolver: ((ref: string) => Promise<string | undefined>) | undefined
+  const resolveCredentialValue = async (ref: string): Promise<string | undefined> => {
+    let hit: string | undefined
+    if (connectedCredentialResolver !== undefined) {
+      hit = await connectedCredentialResolver(ref)
+    } else {
+      const credentials = ctx.get('credentials')
+      hit = credentials !== undefined
+        ? (await credentials.resolve(credentialRef(ref)))?.value
+        : launchEnvironmentOf(ctx).get(ref)?.value
+    }
+    const value = hit?.trim()
+    return value !== undefined && value.length > 0 ? value : undefined
+  }
+
+  /**
+   * The workspace id configured for one account, if any.
+   *
+   * The console channel can discover the current workspace by itself, so an
+   * empty answer is not an error any more — it only means "ask the console".
+   */
+  const workspaceOfAccount = (config: OpenDesignConfig, accountRef: string): string | undefined => {
+    const account = config.accounts?.find((row) => row.apiKeyEnv === accountRef)
+    const workspace = account?.workspaceId ?? (accountRef === config.apiKeyEnv ? config.workspaceId : '')
+    return workspace !== undefined && workspace.length > 0 ? workspace : undefined
+  }
 
   // A self-contained misconfiguration fails at load, naming the field that is
   // wrong, instead of surfacing as a confusing failure at first request.
@@ -206,15 +242,10 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     resolveSession: async () => {
       const ref = current().sessionRef
       if (ref.length === 0) return undefined
-      const resolve = sessionResolverOf(ctx)
-      return await resolve()
+      // Honour the configured reference, not just the historical constant.
+      return await resolveCredentialValue(ref)
     },
-    workspaceOf: (accountRef) => {
-      const config = current()
-      const account = config.accounts?.find((row) => row.apiKeyEnv === accountRef)
-      const workspace = account?.workspaceId ?? (accountRef === config.apiKeyEnv ? config.workspaceId : undefined)
-      return workspace !== undefined && workspace.length > 0 ? workspace : undefined
-    },
+    workspaceOf: (accountRef) => workspaceOfAccount(current(), accountRef),
     activeRef: () => current().apiKeyEnv,
   })
   // Publish the service for other plugins and the page. `provide` must come
@@ -292,28 +323,56 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    * used when the user pressed refresh and is waiting on the result.
    * @returns the reading, published or not.
    */
-  const refreshUsage = async (options: { force?: boolean } = {}): Promise<UsageSnapshot | undefined> => {
-    const config = current()
-    let snapshot: UsageSnapshot
+  /**
+   * Read one quota snapshot from whichever source the configuration offers.
+   *
+   * Sources are tried in order and the first usable reading wins: `vela` (when
+   * selected), the configured console session reference, then the standard
+   * control credential (`OPENDESIGN_CONTROL_KEY`: browser Cookie or
+   * `vela_ctrl_…` key). The last source is what keeps the composer pill working
+   * for a user who never installed the OpenDesign desktop app.
+   */
+  const readQuotaSnapshot = async (config: OpenDesignConfig): Promise<UsageSnapshot> => {
+    const errors: string[] = []
     if (config.useVelaCredential) {
       const vela = locateVela()
       if (vela === undefined) {
-        snapshot = {
-          asOf: new Date().toISOString(),
-          tier: '',
-          eligible: false,
-          windows: [],
-          error: '未找到 vela 命令行。'
-            + `（home=${homedir()} LOCALAPPDATA=${process.env.LOCALAPPDATA ?? 'unset'}）`
-            + '安装并登录 OpenDesign 桌面端后即可自动读取。',
-        }
+        errors.push(`未找到 vela 命令行（OpenDesign 桌面端未安装；LOCALAPPDATA=${process.env.LOCALAPPDATA ?? 'unset'}）`)
       } else {
         ctx.logger.info(`llm-opendesign-go: reading quota via vela (${vela.via}) ${vela.path}`)
-        snapshot = await readVelaUsage(vela.path, config.workspaceId)
+        const snapshot = await readVelaUsage(vela.path, config.workspaceId)
+        if (usable(snapshot)) return snapshot
+        errors.push(snapshot.error ?? 'vela 未返回可用的额度窗口')
       }
-    } else {
-      snapshot = await usage.read()
     }
+    if (config.sessionRef.length > 0) {
+      const snapshot = await usage.read()
+      if (usable(snapshot)) return snapshot
+      errors.push(snapshot.error ?? '控制台会话未返回可用的额度窗口')
+    }
+    const control = await resolveCredentialValue(CONTROL_KEY_REF).catch(() => undefined)
+    if (control !== undefined) {
+      const snapshot = await readControlKeyUsage(control, workspaceOfAccount(config, config.apiKeyEnv))
+      if (usable(snapshot)) return snapshot
+      errors.push(snapshot.error ?? '额度凭据未返回可用的额度窗口')
+    } else if (!config.useVelaCredential && config.sessionRef.length === 0) {
+      errors.push(
+        '未配置额度凭据：请把 OpenDesign 控制台网页请求的完整 Cookie 或 vela_ctrl_ 控制密钥存入 DSH 凭据 '
+        + `${CONTROL_KEY_REF}，或安装并登录 OpenDesign 桌面端后开启「使用本机 OpenDesign 的登录凭证」`,
+      )
+    }
+    return {
+      asOf: new Date().toISOString(),
+      tier: '',
+      eligible: false,
+      windows: [],
+      error: errors.join('；') || '额度来源未配置',
+    }
+  }
+
+  const refreshUsage = async (options: { force?: boolean } = {}): Promise<UsageSnapshot | undefined> => {
+    const config = current()
+    let snapshot = await readQuotaSnapshot(config)
     if (usable(snapshot)) {
       lastGoodUsage = { source: usageSource(config), snapshot }
     } else if (lastGoodUsage !== undefined && lastGoodUsage.source === usageSource(config)) {
@@ -334,12 +393,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
   }
 
   /** Whether this configuration asks for a quota read at all. */
-  const wantsUsage = (): boolean => {
-    const config = current()
-    if (config.useVelaCredential) return true
-    if (config.sessionRef.length === 0) return false
-    return config.workspaceId.length > 0 || config.accounts?.some((row) => row.workspaceId) === true
-  }
+  const wantsUsage = (): boolean => current().enabled
 
   /**
    * Refresh the quota reading, replacing what is stored.
@@ -364,6 +418,30 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
 
   void refreshIfConfigured()
 
+  /** How often the gateway model catalog is re-read while the plugin runs. */
+  const CATALOG_REFRESH_MS = 30 * 60_000
+
+  /** One shared catalog fetch, so a burst of triggers costs one request. */
+  let catalogInflight: Promise<void> | undefined
+  /** When the last catalog read started; drives the periodic refresh. */
+  let catalogFetchedAt = 0
+
+  /**
+   * Tell DSH 0.3 clients to reload `listModels()` for this provider.
+   *
+   * 0.3 caches the model catalog in the client and only reloads it on an
+   * invalidation event. The event is unknown to older hosts, where emitting it
+   * simply reaches no listener.
+   */
+  const emitModelsUpdated = (): void => {
+    try {
+      const emitter = ctx as unknown as { emit(event: string, ...args: unknown[]): unknown }
+      emitter.emit('llm/models-updated', PROVIDER_ID)
+    } catch (error: unknown) {
+      ctx.logger.warn(`llm-opendesign-go: could not announce the model catalog change (${String(error)})`)
+    }
+  }
+
   /**
    * Read which models this account may use and publish the answer.
    *
@@ -371,13 +449,19 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    * or Pro subscriber sees the models their tier pays for without this plugin
    * shipping a table per tier. A failed read falls back to the bundled Go list
    * so the picker is never empty, and records why so the page can say it.
+   *
+   * The write fingerprint excludes `asOf`: an unchanged catalog costs no profile
+   * rewrite even though the poll repeats, and a changed one is announced to the
+   * client after it lands.
    * @param ref - credential reference of the account to ask as.
    */
   const publishCatalog = async (ref: string): Promise<void> => {
     const write = fieldWriterOf(ctx)
     if (write === undefined) return
     const baseURL = current().baseURL
-    const key = await resolveApiKey(ref).catch(() => undefined)
+    const key = await resolveCredentialValue(ref)
+      .then((value) => value === undefined ? undefined : assertUsableApiKey(value, name, ref))
+      .catch(() => undefined)
     // No key means the route is not registered either; writing a fallback
     // snapshot here would claim a catalog for a route that cannot serve it.
     if (key === undefined) return
@@ -406,11 +490,45 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     ctx.logger.info(
       `llm-opendesign-go: catalog ${payload.source} (${split.ids.length} models, ${split.imageIds.length} image)`,
     )
+    const facts = JSON.stringify({
+      source: payload.source,
+      ids: split.ids,
+      imageIds: payload.source === 'gateway' ? split.imageIds : [],
+    })
     const json = JSON.stringify(payload)
     void catalogRetry.publish(
-      () => ({ fingerprint: json, json }),
+      () => ({ fingerprint: facts, json }),
       (value) => write('catalogJson', value),
-    )
+    ).then((stored) => {
+      if (stored) emitModelsUpdated()
+    })
+  }
+
+  /**
+   * Ask the gateway for the model catalog, sharing one in-flight request.
+   * @param ref - credential reference to ask as; defaults to the selected account.
+   */
+  const refreshCatalog = (ref?: string): Promise<void> => {
+    if (catalogInflight !== undefined) return catalogInflight
+    catalogFetchedAt = Date.now()
+    const config = current()
+    const target = ref ?? (config.autoSwitch ? accountsOf(config)[0]?.apiKeyEnv : undefined) ?? config.apiKeyEnv
+    const run = publishCatalog(target)
+      .catch((error: unknown) => {
+        ctx.logger.warn(`llm-opendesign-go: catalog refresh failed (${String(error)})`)
+      })
+      .finally(() => {
+        if (catalogInflight === run) catalogInflight = undefined
+      })
+    catalogInflight = run
+    return run
+  }
+
+  /** Refresh the catalog once the periodic budget has elapsed. */
+  const maybeRefreshCatalog = (): void => {
+    if (catalogInflight !== undefined) return
+    if (Date.now() - catalogFetchedAt < CATALOG_REFRESH_MS) return
+    void refreshCatalog()
   }
 
   // One registry read per start, and one more a minute later when the first
@@ -452,9 +570,25 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     versionRetryTimer = setTimeout(() => { void checkVersions() }, VERSION_RECHECK_MS)
   })()
 
+  /**
+   * Bumped when a quota credential is rewritten, so the next tick re-reads.
+   *
+   * A credential update is not visible in the config document (credentials live
+   * in their own store), so without this the bar would wait out the current
+   * backoff before noticing the fix.
+   */
+  let credentialEpoch = 0
+
   /** Configuration inputs that call for a fresh reading. */
-  const quotaKey = (config: OpenDesignConfig): string =>
-    `${config.useVelaCredential}|${config.sessionRef}|${config.workspaceId}|${config.refreshNonce}`
+  const quotaKey = (config: OpenDesignConfig): string => [
+    String(config.useVelaCredential),
+    config.sessionRef,
+    config.workspaceId,
+    config.refreshNonce,
+    config.apiKeyEnv,
+    String(credentialEpoch),
+    ...(config.accounts ?? []).map((account) => `${account.apiKeyEnv}:${account.workspaceId ?? ''}`),
+  ].join('|')
   let lastUsageKey = quotaKey(current())
   let retries = 0
   // Timestamp of the previous attempt, which the backoff measures against.
@@ -496,6 +630,9 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
       // `tick` queues the read and returns; overlapping reads are already
       // collapsed inside refreshIfConfigured by the usage cache key.
       tick(false)
+      // Model catalogs drift (new models appear, retired ones leave), so the
+      // same minute timer refreshes them on a much slower cadence.
+      maybeRefreshCatalog()
       timer = setTimeout(step, SLOW_POLL_MS)
     }
     const watch = setInterval(() => {
@@ -621,11 +758,8 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    * @returns the usable key, or undefined when nothing is configured for it.
    */
   const resolveApiKey = async (ref: string): Promise<string | undefined> => {
-    const credentials = ctx.get('credentials')
-    const hit = credentials !== undefined
-      ? (await credentials.resolve(credentialRef(ref)))?.value
-      : launchEnvironmentOf(ctx).get(ref)?.value
-    if (hit === undefined || hit.length === 0) return undefined
+    const hit = await resolveCredentialValue(ref)
+    if (hit === undefined) return undefined
     return assertUsableApiKey(hit, name, ref)
   }
 
@@ -767,7 +901,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     const enabled = current().enabled
     if (configured && enabled && registration === undefined) {
       try {
-        void publishCatalog(triedRef.length > 0 ? triedRef : current().apiKeyEnv)
+        void refreshCatalog(triedRef.length > 0 ? triedRef : current().apiKeyEnv)
         registration = ctx.llm.registerAdapter([PROVIDER_ID], adapter)
         ctx.logger.info(`llm-opendesign-go: route "${PROVIDER_ID}" registered as ${DISPLAY_NAME}`)
         publishDiagnostics(configured, triedRef)
@@ -787,8 +921,11 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     publishDiagnostics(configured, triedRef)
   }
 
+  /** Credential resolver captured from the injected credentials scope. */
+  let routeResolver: ((ref: string) => Promise<string | undefined>) | undefined
+
   const syncRoute = (
-    resolve: (ref: string) => Promise<string | undefined> = resolveApiKey,
+    resolve: (ref: string) => Promise<string | undefined> = routeResolver ?? resolveApiKey,
   ): void => {
     const check = ++routeCheck
     // The route's presence follows the selected account: with auto-switch on,
@@ -814,6 +951,36 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
       })
   }
 
+  /**
+   * React to live configuration commits.
+   *
+   * DSH commits volatile config values into the running plugin and emits
+   * `loader/volatile-update` with the changed paths. Without this listener a
+   * toggle of `enabled` back on left the route withdrawn until the app
+   * restarted, and model visibility edits never reached the client's cached
+   * catalog.
+   * @param paths - changed paths emitted by the loader.
+   */
+  const onVolatileUpdate = (paths: unknown): void => {
+    const effects = effectsOfVolatileUpdate(paths)
+    if (effects.resyncRoute) {
+      syncRoute()
+      // Account/reference switches change which catalog the gateway answers
+      // with; an already-registered route needs an explicit refresh because
+      // applyRoute only refreshes when it first registers.
+      if (registration !== undefined && effects.refreshCatalog) void refreshCatalog()
+    } else if (effects.refreshCatalog) {
+      void refreshCatalog()
+    }
+    if (effects.notifyModels) emitModelsUpdated()
+  }
+  try {
+    const events = ctx as unknown as { on(event: string, listener: (paths: unknown) => void): unknown }
+    events.on('loader/volatile-update', onVolatileUpdate)
+  } catch (error: unknown) {
+    ctx.logger.warn(`llm-opendesign-go: could not watch live configuration (${String(error)})`)
+  }
+
   ctx.effect(() => () => {
     registration?.()
     registration = undefined
@@ -830,8 +997,22 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
       if (hit === undefined || hit.length === 0) return undefined
       return assertUsableApiKey(hit, name, ref)
     }
+    connectedCredentialResolver = async (ref: string): Promise<string | undefined> =>
+      (await credentialsCtx.credentials.resolve(credentialRef(ref)))?.value
+    routeResolver = resolveVia
+    // The credentials service was not visible when the startup quota read ran;
+    // wake the one-second watch so the control-key source is tried right away.
+    credentialEpoch += 1
     credentialsCtx.on('credentials/reference-updated', (ref) => {
-      if (ref === current().apiKeyEnv) syncRoute(resolveVia)
+      const config = current()
+      const routeRefs = config.autoSwitch
+        ? accountsOf(config).map((account) => account.apiKeyEnv)
+        : [config.apiKeyEnv]
+      if (routeRefs.includes(ref)) syncRoute(resolveVia)
+      // A rewritten quota credential is not part of the config document; bump
+      // the epoch so the next tick re-reads immediately instead of waiting out
+      // a held backoff.
+      if (ref === CONTROL_KEY_REF || ref === config.sessionRef) credentialEpoch += 1
     })
     syncRoute(resolveVia)
   })

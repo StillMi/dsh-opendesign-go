@@ -9,6 +9,8 @@
 export declare const PROVIDER_ID = "dsh-opendesign-go";
 /** Human-readable provider name shown in selectors and diagnostics. */
 export declare const DISPLAY_NAME = "OpenDesign Go";
+/** GitHub repository that maintains this fork, as `owner/name`. */
+export declare const REPO_SLUG = "StillMi/dsh-opendesign-go";
 /**
  * This build's version, mirrored from package.json by the build step.
  *
@@ -16,7 +18,7 @@ export declare const DISPLAY_NAME = "OpenDesign Go";
  * a single file with no reliable path back to its own package, and the update
  * check needs a value it can compare without filesystem access.
  */
-export declare const PLUGIN_VERSION = "0.1.25";
+export declare const PLUGIN_VERSION = "0.1.26";
 /** Settings namespace this plugin installs and the Web page edits. */
 export declare const SETTINGS_NAMESPACE = "llm-opendesign-go";
 /**

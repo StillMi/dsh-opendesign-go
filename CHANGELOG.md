@@ -2,6 +2,46 @@
 
 版本号与 GitHub 的 `vX.Y.Z` 标签一一对应。安装方式见 [README](README.md)。
 
+## 0.1.26
+
+StillMi 维护分支的第一个版本，修两处在 DSH 0.3.0-rc.2 上实际撞到的问题。
+
+### 余额条不再显示：补上控制台 Cookie / Control Key 额度源
+
+**现象**：选中 OpenDesign Go 的模型，输入框旁没有额度胶囊，设置页额度卡片只报「未找到 vela 命令行」。
+
+**原因**：原版只会走两条路——安装并登录 OpenDesign 桌面端后的 `vela`，或者要求同时手填 `sessionRef` 与 `workspaceId` 的旧控制台会话。未安装桌面端、或只存了 `OPENDESIGN_CONTROL_KEY` 时，两条路都读不到窗口，`usageJson` 里 `windows` 为空，而胶囊在 `windows.length === 0` 时整个不渲染。
+
+**改法**：
+
+1. 新增 `src/control-key-usage.ts`：读取 DSH 凭据 `OPENDESIGN_CONTROL_KEY`，按凭据形状分流——完整网页请求 Cookie 走 `billing/coding-plan-usage` + `billing/summary`，`vela_ctrl_…` 控制密钥走 `billing/preflight` + `wallet/balance`（带 `x-vela-workspace-id`）。两种都可用 `workspaces/current` 自动发现工作区，不再强制手填 `workspaceId`。推理 API Key（`sk-amr-…`）会被明确拒绝，不发给控制台。
+2. `refreshUsage` 改为按顺序尝试来源：`vela`（开启时）→ 配置的 `sessionRef` → `OPENDESIGN_CONTROL_KEY`；前一个失败时继续试下一个，全部失败才把各自的错误合并写进快照。
+3. 修正 `sessionRef` 实际总去解析固定 `OPENDESIGN_SESSION` 的问题，现在真的按配置的引用名取凭据。
+4. 凭据被改写时唤醒额度轮询，不必等退避计时结束；凭据服务挂载后也会立刻重读一次。
+
+### 模型无法更新：路由与目录对实时配置作出反应
+
+**现象**：在设置页重新打开「启用 OpenDesign Go」后模型选择器里仍没有本插件的模型；网关新增模型（如 `deepseek-v4.1-flash-1214`）一直不出现，要重启宿主或更久才可能刷新。
+
+**原因**：
+
+1. 插件的路由注册只在启动和 `credentials/reference-updated` 事件时计算，从未监听 DSH 的 `loader/volatile-update`；而 `enabled`、`apiKeyEnv`、`accounts` 等都是 volatile 字段，切换开关只是改运行中引用，不会重跑 `apply` 或 `syncRoute`。关掉再打开后路由就停在「未注册」。
+2. 模型目录只在首次注册路由时拉一次 `GET /models`，没有周期刷新，也没有手动刷新入口。
+3. DSH 0.3 开始在客户端缓存完整模型目录，适配器需在目录或模型可见性变化时发出 `llm/models-updated(provider)`，插件从未发过。
+
+**改法**：
+
+1. 新增 `src/config-reactivity.ts` 映射 volatile 变更路径；`index.ts` 监听 `loader/volatile-update`：`enabled`/`apiKeyEnv`/`accounts`/`autoSwitch` 变化时重新解析凭据并注册或撤下路由；`baseURL`/`refreshNonce` 等变化时重拉目录；`enabledModelsJson`/`modelParamsJson` 变化时通知客户端刷新模型列表。
+2. 模型目录增加 30 分钟周期刷新（沿用额度轮询的一分钟定时器），并在路由重新注册、账号/基址变化以及 `refreshNonce` 变化时立即重拉；相同目录不重写配置（指纹不含 `asOf`），目录写入落地后发出 `llm/models-updated`。
+3. 设置页「可用模型」卡片新增「刷新目录」按钮，点击写入 `refreshNonce`，立即触发重新拉取。
+4. 更新通道与设置页仓库链接指向 `StillMi/dsh-opendesign-go`，版本号升至 0.1.26；包描述改为社区维护分支。
+
+### 验证
+
+- `tsc -p tsconfig.host.json --noEmit` 与 `tsc -p tsconfig.client.json --noEmit` 全绿。
+- `vitest` 51 个文件、544 项全部通过（新增 `control-key-usage.spec.ts`、`config-reactivity.spec.ts` 与 `route-sync.spec.ts`，最后一个在假 Cordis 上下文里真实驱动 `loader/volatile-update` 验证路由注册/撤下与目录刷新）。
+- `npm run build` / `check:dist` / `verify:load`（Cordis 挂载冒烟）全部通过。
+
 ## 0.1.25
 
 最后一个版本。让插件在 DSH 0.3.0 上重新加载起来：`@deepseek-ai/dsh-llm` 在 0.3.0 移除了 `assertUsableApiKey`（[PR #11](https://github.com/EliteOtaku/dsh-opendesign-go/pull/11)，作者 StillMi）。

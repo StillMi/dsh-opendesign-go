@@ -29,6 +29,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 // Type-only: pulls the client Remote Context merge (ctx.remote).
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import { PACKAGE_NAME } from '../update-check.ts'
+import { REPO_SLUG } from '../config-contract.ts'
 
 /** One sentence describing what happened, plus whether it succeeded. */
 export type UpdateOutcome =
@@ -280,7 +281,7 @@ export function updateCommands(ctx: ClientContext): {
         return { ok: false, message: `卸载当前版本失败，未做改动：${refusalText(removal)}` }
       }
       removed = removal.version
-      const spec = `github:EliteOtaku/${PACKAGE_NAME}#v${version}`
+      const spec = `github:${REPO_SLUG}#v${version}`
       const install = unwrap(await pluginManager.installBundle(spec, {
         enabled: true,
         requestId: crypto.randomUUID(),

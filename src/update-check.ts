@@ -14,7 +14,7 @@
  * @module dsh-opendesign-go/update-check
  */
 
-import { PLUGIN_VERSION } from './config-contract.ts'
+import { PLUGIN_VERSION, REPO_SLUG } from './config-contract.ts'
 
 /** Package name, as the registry, GitHub and the profile all spell it. */
 export const PACKAGE_NAME = 'dsh-opendesign-go'
@@ -29,7 +29,7 @@ export const REGISTRY_LATEST_URL = `https://registry.npmjs.org/${PACKAGE_NAME}/l
  * release and no GitHub Release, so the releases endpoint answers 404 while the
  * tags endpoint carries the whole history.
  */
-export const GITHUB_TAGS_URL = `https://api.github.com/repos/EliteOtaku/${PACKAGE_NAME}/tags?per_page=30`
+export const GITHUB_TAGS_URL = `https://api.github.com/repos/${REPO_SLUG}/tags?per_page=30`
 
 /** One release found on the registry. */
 export interface LatestRelease {

@@ -1,14 +1,10 @@
 # OpenDesign Go for DSH
 
-> **维护状态：已停止维护（2026-12-12）。**
+> **维护状态：由社区 fork 继续维护（[StillMi/dsh-opendesign-go](https://github.com/StillMi/dsh-opendesign-go)）。**
 >
-> 我最近比较忙，没有精力继续维护和开发这个插件。之后的宿主版本适配、缺陷修复和新功能都不会再跟进，`0.1.25` 是最后一个版本。
+> 原仓库 [EliteOtaku/dsh-opendesign-go](https://github.com/EliteOtaku/dsh-opendesign-go) 在 0.1.25 之后停止维护。本分支承接后续的宿主适配与缺陷修复，MIT 许可。
 >
-> 它现在还能装、还能用，只是不会再变了。如果你还需要它，请直接 fork 一份自己维护：MIT 许可，改什么、发不发版都不用问我。
->
-> `0.1.25` 是一次收尾发版：把 `@deepseek-ai/dsh-llm` 在 `0.2.3-alpha.2` 起移除的 `assertUsableApiKey` 收回插件自己（[PR #11](https://github.com/EliteOtaku/dsh-opendesign-go/pull/11)，作者 StillMi），于是 DSH `0.2.3-alpha.2` 与 `0.3.x` 上也能加载了。
->
-> 已经提了 issue / PR 但还在等回复的朋友，抱歉久等。回复都写在各自的讨论串里了，感谢你们的厚爱。
+> 0.1.26 的两处修复：额度读取新增控制台 Cookie / Control Key 来源（DSH 凭据 `OPENDESIGN_CONTROL_KEY`，无需安装 OpenDesign 桌面端）；模型目录会随实时配置变化重新注册路由、每 30 分钟自动刷新，设置页也可点「刷新目录」立即更新。
 
 在 DSH 里使用 OpenDesign 订阅的模型（Go 为 14 个，Plus / Pro / Max 更多）：推理走 OpenAI 风格的 `chat/completions` 或 `responses`，额度、用量和多账号都在设置页里。
 
@@ -133,7 +129,7 @@ npm install -g dsh-opendesign-go@latest
 
 ### 为什么推荐 npm 而不是 GitHub
 
-npm 包把构建产物和依赖版本一起锁定。GitHub 方式也能用（填 `github:EliteOtaku/dsh-opendesign-go`），但有两个代价：
+ npm 包把构建产物和依赖版本一起锁定。GitHub 方式也能用（填 `github:StillMi/dsh-opendesign-go`），但有两个代价：
 
 - **依赖会更慢、更易受上游变动影响**：GitHub 安装走 git 解析，拿到的是默认分支 HEAD，不是某个固定版本。
 - **npm v12 起 git 依赖默认不再解析**。自 npm 12 起 `--allow-git` 默认为 `none`，除非显式允许，`github:` 形式的依赖会被跳过。npm 包不涉及这条限制。
@@ -235,7 +231,7 @@ Responses 那边有四处字段名不同，插件各自做了投影，不需要�
 设置页在发现新版本时会显示一张更新卡片，两个按钮：
 
 - **一键更新**（主路径）：走 npm registry，与桌面端插件管理界面同一条 Host 通道（`remote.pluginManager.updateBundle`）。它会先做版本检查，失败时由 Host 自己把旧版装回来。
-- **从 GitHub 装**（兜底）：从仓库标签安装（`github:EliteOtaku/dsh-opendesign-go#vX.Y.Z`）。Host 不允许安装一个 profile 里已有的包名，所以这条路会**先卸载再安装**；本插件在安装失败时会把原版本装回去，并把结果如实写在卡片上。
+- **从 GitHub 装**（兜底）：从仓库标签安装（`github:StillMi/dsh-opendesign-go#vX.Y.Z`）。Host 不允许安装一个 profile 里已有的包名，所以这条路会**先卸载再安装**；本插件在安装失败时会把原版本装回去，并把结果如实写在卡片上。
 
 两个按钮各自只在对应来源有更新时出现：npm 的发布与仓库的标签可能不同步（先打标签后发布是常态），少一个来源就少一个按钮，而不是给一个无版本可装的按钮。
 
