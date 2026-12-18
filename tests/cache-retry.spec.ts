@@ -164,6 +164,27 @@ describe('createCacheRetry', () => {
     await expect(done).resolves.toBe(false)
   })
 
+  it('ignores publish calls made after dispose', async () => {
+    const clock = fakeClock()
+    const retry = createCacheRetry({ delays: [10_000], clock })
+    retry.dispose()
+    let calls = 0
+    await expect(retry.publish(snapshot('a'), async () => { calls += 1; return false })).resolves.toBe(false)
+    expect(calls).toBe(0)
+    expect(retry.pending).toBe(false)
+  })
+
+  it('skips the initial write when initialFingerprint already matches the document', async () => {
+    const clock = fakeClock()
+    const retry = createCacheRetry({ delays: [1_000], clock, initialFingerprint: 'a' })
+    const stored: string[] = []
+    const store = async (json: string): Promise<boolean> => { stored.push(json); return true }
+    await expect(retry.publish(snapshot('a'), store)).resolves.toBe(true)
+    expect(stored).toHaveLength(0)
+    await expect(retry.publish(snapshot('b'), store)).resolves.toBe(true)
+    expect(stored).toHaveLength(1)
+  })
+
   it('reports each wait before taking it', async () => {
     const clock = fakeClock()
     const waits: number[] = []

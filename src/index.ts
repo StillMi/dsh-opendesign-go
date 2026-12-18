@@ -22,7 +22,7 @@ import { OpenDesignAdapter } from './adapter.ts'
 import { assertUsableApiKey } from './api-key.ts'
 import { Config, assertApiKeyEnv, assertBaseURL, readConfig } from './config.ts'
 import type { LiveConfig } from './config.ts'
-import { DISPLAY_NAME, PROVIDER_ID, SETTINGS_NAMESPACE } from './config-contract.ts'
+import { DISPLAY_NAME, PLUGIN_VERSION, PROVIDER_ID, SETTINGS_NAMESPACE } from './config-contract.ts'
 import type { OpenDesignConfig } from './config-contract.ts'
 import { GO_DESIGN_PLAN_MODELS, isImageModel, listSeedModels } from './catalog.ts'
 import { fetchGatewayModels } from './catalog-fetch.ts'
@@ -114,6 +114,18 @@ const VERSION_RECHECK_MS = 60_000
 import { fieldWriterOf, installHostSettings } from './host-settings.ts'
 import { createCacheRetry } from './cache-retry.ts'
 import type { CacheSnapshot } from './cache-retry.ts'
+import {
+  catalogFactsFingerprint,
+  diagnosticsFactsFingerprint,
+  initialCatalogFingerprint,
+  initialDiagnosticsFingerprint,
+  initialReportFingerprint,
+  initialUpdateFingerprint,
+  initialUsageFingerprint,
+  reportFactsFingerprint,
+  updateFactsFingerprint,
+  usageFactsFingerprint,
+} from './cache-fingerprint.ts'
 import { createThrottle, systemClock } from './throttle.ts'
 import { OpenDesignUsageService } from './usage.ts'
 import { DEFAULT_SESSION_REF } from './config-contract.ts'
@@ -205,6 +217,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    */
   const diagnosticsRetry = createCacheRetry({
     delays: CACHE_RETRY_MS,
+    initialFingerprint: initialDiagnosticsFingerprint(initial.diagnosticsJson),
     onRetry: (delayMs, attempt) => {
       ctx.logger.info(`llm-opendesign-go: retrying diagnosticsJson in ${delayMs}ms (attempt ${attempt})`)
     },
@@ -214,6 +227,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
   })
   const updateRetry = createCacheRetry({
     delays: CACHE_RETRY_MS,
+    initialFingerprint: initialUpdateFingerprint(initial.updateJson, PLUGIN_VERSION),
     onRetry: (delayMs, attempt) => {
       ctx.logger.info(`llm-opendesign-go: retrying updateJson in ${delayMs}ms (attempt ${attempt})`)
     },
@@ -223,6 +237,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
   })
   const catalogRetry = createCacheRetry({
     delays: CACHE_RETRY_MS,
+    initialFingerprint: initialCatalogFingerprint(initial.catalogJson),
     onRetry: (delayMs, attempt) => {
       ctx.logger.info(`llm-opendesign-go: retrying catalogJson in ${delayMs}ms (attempt ${attempt})`)
     },
@@ -265,6 +280,10 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    * 1,440 profile-level file locks a day.
    */
   let pendingUsage: UsageSnapshot | undefined
+  /** Whether an explicit user refresh requested writing even when quota facts are unchanged. */
+  let pendingUsageForce = false
+  /** Last quota facts known to be persisted in `cordis.patch.yml` (excluding timestamps). */
+  let lastPublishedUsageFingerprint = initialUsageFingerprint(initial.usageJson)
   /** Most recent reading that carried numbers, and the source it belongs to. */
   let lastGoodUsage: { readonly source: string, readonly snapshot: UsageSnapshot } | undefined
 
@@ -292,8 +311,12 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     clock: systemClock,
     publish: () => {
       const snapshot = pendingUsage
+      const force = pendingUsageForce
       if (snapshot === undefined) return
       pendingUsage = undefined
+      pendingUsageForce = false
+      const fingerprint = usageFactsFingerprint(snapshot)
+      if (!force && fingerprint === lastPublishedUsageFingerprint) return
       const write = fieldWriterOf(ctx)
       if (write === undefined) {
         return
@@ -301,7 +324,8 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
       // Refusals are left to the next poll: this field is republished by the
       // quota timer, so a missed write costs one interval rather than sticking.
       void write('usageJson', JSON.stringify(snapshot)).then((stored) => {
-      }, (error: unknown) => {
+        if (stored) lastPublishedUsageFingerprint = fingerprint
+      }, () => {
       })
     },
   })
@@ -421,7 +445,9 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     })
   }
 
-  const refreshUsage = async (options: { force?: boolean } = {}): Promise<UsageSnapshot | undefined> => {
+  const refreshUsage = async (
+    options: { force?: boolean, forceWrite?: boolean } = {},
+  ): Promise<UsageSnapshot | undefined> => {
     const config = current()
     const startedAt = Date.now()
     let snapshot = await readQuota(config)
@@ -438,8 +464,17 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     // finished. They differ when a failure kept the previous numbers, and the
     // page settles its refresh button on this one.
     snapshot = { ...snapshot, attemptedAt: new Date().toISOString() }
-    pendingUsage = snapshot
-    usageThrottle.request(options.force === true)
+    const forceThrottle = options.force === true || options.forceWrite === true
+    const forceWrite = options.forceWrite === true
+    const fingerprint = usageFactsFingerprint(snapshot)
+    // Skip profile writes on steady-state polls (and startup credential mount)
+    // whose quota facts did not move; explicit manual refreshes (`forceWrite`)
+    // still publish immediately so `attemptedAt` advances and clears the spinner.
+    if (forceWrite || pendingUsageForce || fingerprint !== lastPublishedUsageFingerprint) {
+      pendingUsage = snapshot
+      pendingUsageForce = pendingUsageForce || forceWrite
+      usageThrottle.request(forceThrottle)
+    }
     ctx.logger.info(`llm-opendesign-go: quota ${usage.describe(snapshot)}`)
     return snapshot
   }
@@ -454,11 +489,14 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    * failed one: a startup attempt can lose a race against the settings service
    * or the CLI probe, and treating that as success would leave the bar empty
    * for the whole session.
-   * @param options - `force` publishes immediately instead of waiting out the
-   * publish throttle.
+   * @param options - `force` publishes immediately when facts moved instead of
+   * waiting out the publish throttle; `forceWrite` also writes when facts are
+   * unchanged, used when the user clicked refresh and is waiting on `attemptedAt`.
    * @returns the reading, when one was attempted.
    */
-  const refreshIfConfigured = async (options: { force?: boolean } = {}): Promise<UsageSnapshot | undefined> => {
+  const refreshIfConfigured = async (
+    options: { force?: boolean, forceWrite?: boolean } = {},
+  ): Promise<UsageSnapshot | undefined> => {
     if (!wantsUsage()) return undefined
     try {
       return await refreshUsage(options)
@@ -534,18 +572,18 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     const payload = entries === undefined
       ? {
         asOf,
-        source: 'fallback',
+        source: 'fallback' as const,
         ids: split.ids,
         error: '未能读取网关模型目录，正在显示内置的 Go 套餐列表',
       }
-      : { asOf, source: 'gateway', ids: split.ids, ...(split.imageIds.length === 0 ? {} : { imageIds: split.imageIds }) }
+      : { asOf, source: 'gateway' as const, ids: split.ids, ...(split.imageIds.length === 0 ? {} : { imageIds: split.imageIds }) }
     ctx.logger.info(
       `llm-opendesign-go: catalog ${payload.source} (${split.ids.length} models, ${split.imageIds.length} image)`,
     )
-    const facts = JSON.stringify({
+    const facts = catalogFactsFingerprint({
       source: payload.source,
       ids: split.ids,
-      imageIds: payload.source === 'gateway' ? split.imageIds : [],
+      imageIds: split.imageIds,
     })
     const json = JSON.stringify(payload)
     void catalogRetry.publish(
@@ -588,7 +626,9 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
   // newer: the settings page shows what each source last reported, and "did not
   // answer" has to stay distinguishable from "no update".
   let versionRetryTimer: ReturnType<typeof setTimeout> | undefined
+  let versionCheckDisposed = false
   ctx.effect(() => () => {
+    versionCheckDisposed = true
     if (versionRetryTimer !== undefined) clearTimeout(versionRetryTimer)
   })
 
@@ -606,11 +646,16 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     const write = fieldWriterOf(ctx)
     if (write !== undefined) {
       const json = snapshotOf(release, tag)
+      const fingerprint = updateFactsFingerprint({
+        current: PLUGIN_VERSION,
+        npm: release?.version,
+        github: tag,
+      })
       // This runs at most twice per start, so a refused write would leave the
       // page with no snapshot at all until the next restart — the one case where
       // a retry is worth more than the lock it costs.
       void updateRetry.publish(
-        () => ({ fingerprint: json, json }),
+        () => ({ fingerprint, json }),
         (value) => write('updateJson', value),
       )
     }
@@ -618,8 +663,11 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
   }
 
   void (async () => {
-    if (await checkVersions()) return
-    versionRetryTimer = setTimeout(() => { void checkVersions() }, VERSION_RECHECK_MS)
+    if (await checkVersions() || versionCheckDisposed) return
+    versionRetryTimer = setTimeout(() => {
+      if (!versionCheckDisposed) void checkVersions()
+    }, VERSION_RECHECK_MS)
+    versionRetryTimer.unref?.()
   })()
 
   /**
@@ -648,6 +696,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     'apiKeyEnv', 'accounts', 'autoSwitch', 'enabled',
   ])
   let lastUsageKey = quotaKey(current())
+  let lastRefreshNonce = current().refreshNonce
   let retries = 0
   // Timestamp of the previous attempt, which the backoff measures against.
   // Negative infinity because nothing has been tried yet on the first tick.
@@ -657,9 +706,13 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     const config = current()
     const key = quotaKey(config)
     const changed = key !== lastUsageKey
+    const nonceChanged = config.refreshNonce !== lastRefreshNonce
     if (changed) {
       lastUsageKey = key
       retries = 0
+    }
+    if (nonceChanged) {
+      lastRefreshNonce = config.refreshNonce
     }
     if (!force && !readDue({
       changed,
@@ -670,10 +723,10 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
     })) return
     if (!changed) retries += 1
     lastAttemptAt = Date.now()
-    // A configuration change — including the refresh button's nonce — means
-    // someone is waiting on this number, so it is published at once instead of
-    // waiting out the publish throttle.
-    void refreshIfConfigured({ force: changed }).then((snapshot) => {
+    // A configuration change publishes immediately when facts differ; an explicit
+    // refresh button click (`refreshNonce`) also writes unchanged facts so
+    // `attemptedAt` advances and clears the button spinner.
+    void refreshIfConfigured({ force: changed, forceWrite: nonceChanged || force }).then((snapshot) => {
       retries = nextRetries(retries, usable(snapshot))
     })
   }
@@ -788,6 +841,8 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
    * recomposition — far more than a page that nobody is looking at is worth. The
    * burst behaviour still lands one write, so a single call updates the page.
    */
+  /** Last usage report facts known to be persisted in `cordis.patch.yml`. */
+  let lastPublishedReportFingerprint = initialReportFingerprint(initial.reportJson)
   const reportThrottle = createThrottle({
     intervalMs: PUBLISH_MIN_INTERVAL_MS,
     clock: systemClock,
@@ -798,7 +853,12 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
       const base = summarize(ledger.all(), now - REPORT_WINDOW_MS, now)
       const recovered = recoveredSpend()
       const report = recovered === undefined ? base : { ...base, recovered }
-      void write('reportJson', JSON.stringify(report))
+      const fingerprint = reportFactsFingerprint(report)
+      if (fingerprint === lastPublishedReportFingerprint) return
+      void write('reportJson', JSON.stringify(report)).then((stored) => {
+        if (stored) lastPublishedReportFingerprint = fingerprint
+      }, () => {
+      })
     },
   })
   const publishReport = (): void => { reportThrottle.request() }
@@ -954,8 +1014,7 @@ export function apply(ctx: Context, raw?: Partial<OpenDesignConfig> | LiveConfig
         attachmentsMounted: attachments !== undefined,
         asOf: new Date().toISOString(),
       }
-      const { asOf: _asOf, ...facts } = payload
-      return { fingerprint: JSON.stringify(facts), json: JSON.stringify(payload) }
+      return { fingerprint: diagnosticsFactsFingerprint(payload), json: JSON.stringify(payload) }
     }
     void diagnosticsRetry.publish(snapshot, (json) => write('diagnosticsJson', json))
   }

@@ -68,19 +68,23 @@ export interface CacheRetry {
 export function createCacheRetry(options: {
   delays: readonly number[]
   clock?: ThrottleClock
+  /** Fingerprint already persisted in the profile document at startup, if known. */
+  initialFingerprint?: string | undefined
   /** Called before each wait, so a retry is visible in the log. */
   onRetry?: (delayMs: number, attempt: number) => void
   /** Called after the last attempt was refused; the caller reports it. */
   onGiveUp?: (attempts: number) => void
 }): CacheRetry {
-  const { delays, clock = systemClock, onRetry, onGiveUp } = options
+  const { delays, clock = systemClock, initialFingerprint, onRetry, onGiveUp } = options
   /** Which chain owns the field; bumping it retires the running one. */
   let current = 0
   let handle: unknown
   /** Wakes the sleep early when a newer chain or a disposal cancels it. */
   let wake: (() => void) | undefined
   /** Fingerprint the document was last seen to carry. */
-  let stored: string | undefined
+  let stored: string | undefined = initialFingerprint
+  /** Once disposed, late async callers (e.g. an in-flight startup fetch) must not arm new retries. */
+  let disposed = false
 
   const sleep = (ms: number): Promise<void> => new Promise((resolve) => {
     const done = (): void => {
@@ -104,19 +108,21 @@ export function createCacheRetry(options: {
 
   return {
     async publish(snapshot, store): Promise<boolean> {
+      if (disposed) return false
       stop()
       const mine = current
       // The watermark advances only on a stored value. Recording it before the
       // write is what made one refusal permanent: every later poll found the
       // fingerprint already known and returned without touching the document.
       for (let attempt = 0; ; attempt += 1) {
-        if (mine !== current) return false
+        if (disposed || mine !== current) return false
         const { fingerprint, json } = snapshot()
         if (fingerprint === stored) return true
         if (await store(json)) {
           stored = fingerprint
           return true
         }
+        if (disposed || mine !== current) return false
         const delayMs = delays[attempt]
         if (delayMs === undefined) {
           onGiveUp?.(attempt + 1)
@@ -127,6 +133,7 @@ export function createCacheRetry(options: {
       }
     },
     dispose(): void {
+      disposed = true
       stop()
     },
     get pending(): boolean {

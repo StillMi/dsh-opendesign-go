@@ -2,6 +2,31 @@
 
 版本号与 GitHub 的 `vX.Y.Z` 标签一一对应。安装方式见 [README](README.md)。
 
+## 0.1.28
+
+消除闲置时每 5 分钟重写 `cordis.patch.yml` 触发宿主 HMR 反复校验与重载的问题，并修复卸载后延迟重试定时器泄漏。
+
+### 现象
+
+即使完全未发起对话、额度数字没有任何变化，插件每隔 5 分钟也会调用 `settings.update()` 锁目录并整份重写 `cordis.patch.yml`（每天约 288 次），同时每次启动或重载还会因时间戳字段变化重复写回 `reportJson`、`updateJson`、`diagnosticsJson` 与 `catalogJson`。在 DSH 0.3 下，每次 `cordis.patch.yml` 被改写都会触发 `dsh-hmr` 执行 `reconcileProfile()`；若 `node_modules` 曾被其他安装/回滚操作触碰，还会被该 5 分钟节拍不断放大成全插件周期性重载。
+
+### 原因
+
+1. **缓存字段去重未剥离时间戳。** `usageJson`（`asOf` / `attemptedAt`）、`reportJson`（滑动窗口 `since` / `until`）与 `updateJson`（`checkedAt`）每次序列化都带新时间戳，导致 `fieldWriterOf` 的字符串相等判断永远失效。
+2. **启动态未对齐已落盘指纹。** `diagnosticsRetry`、`catalogRetry`、`updateRetry` 与节流器启动时均从空指纹起步，且 `ctx.inject(['credentials'])` 在启动时自增 `credentialEpoch` 会把 `changed=true` 传给 `refreshIfConfigured({ force: true })`，每次启动都强制重写一次 `usageJson`。
+3. **卸载后异步回调仍会武装重试定时器。** `createCacheRetry` 未记录 `disposed` 状态，`versionRetryTimer` 也缺少卸载守卫与 `.unref()`，在插件被卸载或冒烟退出时残留 45~60 秒定时器。
+
+### 改法
+
+1. 新增 `src/cache-fingerprint.ts`，为 `usageJson`、`reportJson`、`diagnosticsJson`、`catalogJson`、`updateJson` 提供剥离时间戳的事实指纹与启动期初始指纹解析（`updateJson` 在同版本且 `checkedAt` 距今不足 12 小时内视为新鲜，保留设置页 24 小时过期提示语义）。
+2. `src/index.ts` 将「配置变更立即穿透节流（`force`）」与「用户点击手动刷新按钮强制写入（`forceWrite`，仅由 `refreshNonce` 变化触发）」拆开：闲置轮询与启动凭据挂载若额度事实未变则零写入；额度变动时前沿立即写回；点「刷新 / 刷新额度」仍立即写入并推进 `attemptedAt` 结束转圈。
+3. `src/cache-retry.ts` 支持 `initialFingerprint`，并在 `dispose()` 后拒绝迟到的 `publish()` 调用；`src/index.ts` 为 `versionRetryTimer` 增加 `versionCheckDisposed` 守卫与 `.unref()`。
+
+### 验证
+
+- 新增 `tests/cache-fingerprint.spec.ts` 与 `tests/cache-retry.spec.ts` 用例，覆盖五类字段指纹、12 小时新鲜窗口、闲置 15 分钟零写入、额度变化即时写回、手动 `refreshNonce` 强制写回与卸载后拒绝重试；全部 52 个文件、553 项测试通过。
+- `tsc`（host / client）、`npm run check:dist`、`npm run verify:load`（Cordis 实载冒烟）全绿。
+
 ## 0.1.27
 
 修「读取额度卡死、一直获取不到」：DSH 0.3 的 HMR 重载之后，插件在定时器里的所有配置写回都被宿主拒绝。

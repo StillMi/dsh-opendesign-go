@@ -22,7 +22,7 @@ export const REPO_SLUG = 'StillMi/dsh-opendesign-go'
  * a single file with no reliable path back to its own package, and the update
  * check needs a value it can compare without filesystem access.
  */
-export const PLUGIN_VERSION = '0.1.27'
+export const PLUGIN_VERSION = '0.1.28'
 
 /** Settings namespace this plugin installs and the Web page edits. */
 export const SETTINGS_NAMESPACE = 'llm-opendesign-go'

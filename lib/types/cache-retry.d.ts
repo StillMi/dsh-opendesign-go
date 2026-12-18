@@ -38,6 +38,8 @@ export interface CacheRetry {
 export declare function createCacheRetry(options: {
     delays: readonly number[];
     clock?: ThrottleClock;
+    /** Fingerprint already persisted in the profile document at startup, if known. */
+    initialFingerprint?: string | undefined;
     /** Called before each wait, so a retry is visible in the log. */
     onRetry?: (delayMs: number, attempt: number) => void;
     /** Called after the last attempt was refused; the caller reports it. */
